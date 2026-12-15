@@ -7,43 +7,43 @@ Validation date: [DATE]
 
 ## Dependency security
 
-- Dependency graph available:
-- Dependency graph enabled:
-- Dependabot alerts enabled:
-- Dependabot security updates enabled:
-- Test dependency recognized:
-- Alert generated:
-- Evidence:
+- Dependency graph available:Yes
+- Dependency graph enabled:Yes
+- Dependabot alerts enabled:Yes
+- Dependabot security updates enabled:Yes
+- Test dependency recognized:Yes
+- Alert generated:Yes
+- Evidence: Flask vulnerability detected
 
 ## Code security
 
-- CodeQL available:
-- Setup type: Default / Advanced
-- Language detected:
-- Workflow completed:
-- Findings produced:
-- Evidence:
-- Configuration errors:
+- CodeQL available:Yes
+- Setup type: Default / Advanced -Default
+- Language detected:Python
+- Workflow completed:Yes
+- Findings produced: Yes  
+- Evidence: Flask vulnerability detected
+- Configuration errors: no  
 
 ## Secret protection
 
-- Secret scanning available:
-- Secret scanning enabled:
-- Push protection available:
-- Push protection enabled:
-- Alert-management page accessible:
-- Features unavailable in this account:
+- Secret scanning available:Yes
+- Secret scanning enabled:Yes
+- Push protection available:Yes
+- Push protection enabled:Yes
+- Alert-management page accessible:No
+- Features unavailable in this account:1
 
 ## Gaps
 
-- Missing controls:
-- Licensing or permission limitations:
-- Configuration issues:
-- Follow-up actions:
+- Missing controls:0
+- Licensing or permission limitations:none
+- Configuration issues:none
+- Follow-up actions:1
 
 ## Validation conclusion
 
-- Controls configured:
-- Controls operationally validated:
-- Controls not validated:
-- Overall result: Pass / Partial / Fail
+- Controls configured:yes
+- Controls operationally validated:all
+- Controls not validated:0
+- Overall result: Pass / Partial / Fail - Pass
