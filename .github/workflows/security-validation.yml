@@ -1,0 +1,195 @@
+name: GHAS Security Validation
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Validate GitHub security controls
+        env:
+          GHAS_TOKEN: ${{ secrets.GHAS_VALIDATION_TOKEN }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import re
+          import urllib.request
+          import urllib.error
+          from datetime import datetime, timezone
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GHAS_TOKEN"]
+          base = f"https://api.github.com/repos/{repo}"
+
+          if not token:
+              raise SystemExit("GHAS_VALIDATION_TOKEN is missing")
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2026-03-10"
+          }
+
+          def get(url):
+              request = urllib.request.Request(
+                  url, headers=headers, method="GET"
+              )
+              try:
+                  with urllib.request.urlopen(
+                      request, timeout=30
+                  ) as response:
+                      raw = response.read()
+                      data = json.loads(raw) if raw else None
+                      return response.status, data, response.headers
+              except urllib.error.HTTPError as error:
+                  return error.code, None, {}
+              except urllib.error.URLError:
+                  return 0, None, {}
+
+          def count_alerts(path):
+              url = base + path
+              total = 0
+
+              while url:
+                  status, data, response_headers = get(url)
+
+                  if status != 200 or not isinstance(data, list):
+                      return f"Not verified (HTTP {status})"
+
+                  total += len(data)
+
+                  link = response_headers.get("Link", "")
+                  next_page = re.search(
+                      r'<([^>]+)>;\s*rel="next"', link
+                  )
+                  url = next_page.group(1) if next_page else None
+
+                  if url and not url.startswith(
+                      "https://api.github.com/"
+                  ):
+                      return "Not verified (unexpected URL)"
+
+              return str(total)
+
+          status, data, _ = get(base)
+
+          if status != 200 or not isinstance(data, dict):
+              raise SystemExit(
+                  f"Repository access failed: HTTP {status}"
+              )
+
+          security = data.get("security_and_analysis") or {}
+
+          def setting(name):
+              return security.get(name, {}).get(
+                  "status", "Not verified"
+              )
+
+          secret_scanning = setting("secret_scanning")
+          push_protection = setting(
+              "secret_scanning_push_protection"
+          )
+
+          status, _, _ = get(base + "/vulnerability-alerts")
+          dependabot = (
+              "Enabled" if status == 204
+              else f"Not verified (HTTP {status})"
+          )
+
+          status, updates, _ = get(
+              base + "/automated-security-fixes"
+          )
+
+          if status == 200 and isinstance(updates, dict):
+              if updates.get("paused"):
+                  security_updates = "Paused"
+              elif updates.get("enabled"):
+                  security_updates = "Enabled"
+              else:
+                  security_updates = "Disabled"
+          else:
+              security_updates = f"Not verified (HTTP {status})"
+
+          status, setup, _ = get(
+              base + "/code-scanning/default-setup"
+          )
+          codeql_setup = (
+              setup.get("state", "Not verified")
+              if status == 200 and isinstance(setup, dict)
+              else f"Not verified (HTTP {status})"
+          )
+
+          status, analyses, _ = get(
+              base + "/code-scanning/analyses"
+              "?tool_name=CodeQL&per_page=100"
+          )
+
+          if status == 200 and isinstance(analyses, list):
+              successful = [
+                  a for a in analyses
+                  if not a.get("error")
+                  and a.get("ref") ==
+                      "refs/heads/" + data["default_branch"]
+              ]
+              latest_scan = max(
+                  (a["created_at"] for a in successful),
+                  default="No successful scan in returned records"
+              )
+          else:
+              latest_scan = f"Not verified (HTTP {status})"
+
+          dependabot_count = count_alerts(
+              "/dependabot/alerts?state=open&per_page=100"
+          )
+          code_count = count_alerts(
+              "/code-scanning/alerts?state=open&per_page=100"
+          )
+          secret_count = count_alerts(
+              "/secret-scanning/alerts?state=open&per_page=100"
+          )
+
+          report = f"""
+          # GHAS Security Validation Report
+
+          Repository: {repo}
+
+          Date: {datetime.now(timezone.utc).isoformat()}
+
+          Visibility: {data.get('visibility', 'Unknown')}
+
+          | Security control | Result |
+          |---|---|
+          | Dependabot alerts | {dependabot} |
+          | Dependabot security updates | {security_updates} |
+          | Secret scanning | {secret_scanning} |
+          | Push protection | {push_protection} |
+          | CodeQL default setup | {codeql_setup} |
+          | Latest successful CodeQL default-branch analysis* | {latest_scan} |
+          | Open Dependabot alerts | {dependabot_count} |
+          | Open code scanning alerts | {code_count} |
+          | Open secret scanning alerts | {secret_count} |
+
+          *Based on the first 100 returned CodeQL analysis records.
+
+          This is a read-only assessment.
+          Not verified does not mean disabled.
+          Zero alerts does not guarantee secure code.
+          """
+
+          from textwrap import dedent
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a", encoding="utf-8"
+          ) as summary:
+              summary.write(dedent(report))
+
+          print("Security validation report generated.")
+          PY
