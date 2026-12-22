@@ -8,16 +8,17 @@ permissions: {}
 jobs:
   validate-security:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
-      - name: Validate GitHub security controls
+      - name: Validate and export security findings
         env:
           GHAS_TOKEN: ${{ secrets.GHAS_VALIDATION_TOKEN }}
         shell: bash
         run: |
           python3 <<'PY'
           import os
+          import csv
           import json
           import re
           import urllib.request
@@ -27,6 +28,9 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GHAS_TOKEN"]
           base = f"https://api.github.com/repos/{repo}"
+          timestamp = datetime.now(timezone.utc).isoformat()
+
+          os.makedirs("reports", exist_ok=True)
 
           if not token:
               raise SystemExit("GHAS_VALIDATION_TOKEN is missing")
@@ -53,17 +57,18 @@ jobs:
               except urllib.error.URLError:
                   return 0, None, {}
 
-          def count_alerts(path):
+          # Retrieve all pages from an API endpoint.
+          def get_all(path):
               url = base + path
-              total = 0
+              records = []
 
               while url:
                   status, data, response_headers = get(url)
 
                   if status != 200 or not isinstance(data, list):
-                      return f"Not verified (HTTP {status})"
+                      return None, f"Not verified (HTTP {status})"
 
-                  total += len(data)
+                  records.extend(data)
 
                   link = response_headers.get("Link", "")
                   next_page = re.search(
@@ -74,10 +79,39 @@ jobs:
                   if url and not url.startswith(
                       "https://api.github.com/"
                   ):
-                      return "Not verified (unexpected URL)"
+                      return None, "Unexpected pagination URL"
 
-              return str(total)
+              return records, "Success"
 
+          # Protect Excel from formula-like CSV values.
+          def safe_cell(value):
+              if value is None:
+                  return ""
+              if isinstance(value, str):
+                  if value.lstrip().startswith(("=", "+", "-", "@")):
+                      return "'" + value
+              return value
+
+          # Create downloadable CSV files.
+          def write_csv(filename, columns, rows):
+              with open(
+                  f"reports/{filename}",
+                  "w",
+                  newline="",
+                  encoding="utf-8-sig"
+              ) as csvfile:
+                  writer = csv.DictWriter(
+                      csvfile, fieldnames=columns
+                  )
+                  writer.writeheader()
+
+                  for row in rows:
+                      writer.writerow({
+                          col: safe_cell(row.get(col, ""))
+                          for col in columns
+                      })
+
+          # Retrieve repository configuration.
           status, data, _ = get(base)
 
           if status != 200 or not isinstance(data, dict):
@@ -98,7 +132,7 @@ jobs:
           )
 
           status, _, _ = get(base + "/vulnerability-alerts")
-          dependabot = (
+          dependabot_enabled = (
               "Enabled" if status == 204
               else f"Not verified (HTTP {status})"
           )
@@ -120,18 +154,20 @@ jobs:
           status, setup, _ = get(
               base + "/code-scanning/default-setup"
           )
+
           codeql_setup = (
               setup.get("state", "Not verified")
               if status == 200 and isinstance(setup, dict)
               else f"Not verified (HTTP {status})"
           )
 
-          status, analyses, _ = get(
-              base + "/code-scanning/analyses"
+          # Retrieve successful CodeQL scan evidence.
+          analyses, analysis_status = get_all(
+              "/code-scanning/analyses"
               "?tool_name=CodeQL&per_page=100"
           )
 
-          if status == 200 and isinstance(analyses, list):
+          if analyses is not None:
               successful = [
                   a for a in analyses
                   if not a.get("error")
@@ -140,56 +176,240 @@ jobs:
               ]
               latest_scan = max(
                   (a["created_at"] for a in successful),
-                  default="No successful scan in returned records"
+                  default="No successful scan found"
               )
           else:
-              latest_scan = f"Not verified (HTTP {status})"
+              latest_scan = analysis_status
 
-          dependabot_count = count_alerts(
-              "/dependabot/alerts?state=open&per_page=100"
-          )
-          code_count = count_alerts(
-              "/code-scanning/alerts?state=open&per_page=100"
-          )
-          secret_count = count_alerts(
-              "/secret-scanning/alerts?state=open&per_page=100"
+          # Retrieve ALL alert states.
+          dep_alerts, dep_status = get_all(
+              "/dependabot/alerts?per_page=100"
           )
 
-          report = f"""
-          # GHAS Security Validation Report
+          code_alerts, code_status = get_all(
+              "/code-scanning/alerts?per_page=100"
+          )
 
-          Repository: {repo}
+          secret_alerts, secret_status = get_all(
+              "/secret-scanning/alerts?per_page=100"
+          )
 
-          Date: {datetime.now(timezone.utc).isoformat()}
+          # Prepare Dependabot CSV.
+          dep_rows = []
 
-          Visibility: {data.get('visibility', 'Unknown')}
+          for alert in dep_alerts or [\]:
+              dependency = alert.get("dependency") or {}
+              package = dependency.get("package") or {}
+              advisory = alert.get("security_advisory") or {}
+              vulnerability = alert.get(
+                  "security_vulnerability"
+              ) or {}
+              patched = vulnerability.get(
+                  "first_patched_version"
+              ) or {}
 
-          | Security control | Result |
-          |---|---|
-          | Dependabot alerts | {dependabot} |
-          | Dependabot security updates | {security_updates} |
-          | Secret scanning | {secret_scanning} |
-          | Push protection | {push_protection} |
-          | CodeQL default setup | {codeql_setup} |
-          | Latest successful CodeQL default-branch analysis* | {latest_scan} |
-          | Open Dependabot alerts | {dependabot_count} |
-          | Open code scanning alerts | {code_count} |
-          | Open secret scanning alerts | {secret_count} |
+              dep_rows.append({
+                  "repository": repo,
+                  "alert_number": alert.get("number"),
+                  "state": alert.get("state"),
+                  "package": package.get("name"),
+                  "ecosystem": package.get("ecosystem"),
+                  "manifest": dependency.get("manifest_path"),
+                  "severity": advisory.get("severity"),
+                  "cve": advisory.get("cve_id"),
+                  "ghsa": advisory.get("ghsa_id"),
+                  "vulnerable_range": vulnerability.get(
+                      "vulnerable_version_range"
+                  ),
+                  "patched_version": patched.get("identifier"),
+                  "created_at": alert.get("created_at"),
+                  "fixed_at": alert.get("fixed_at"),
+                  "dismissed_at": alert.get("dismissed_at"),
+                  "dismissed_reason": alert.get("dismissed_reason"),
+                  "alert_url": alert.get("html_url")
+              })
 
-          *Based on the first 100 returned CodeQL analysis records.
+          write_csv(
+              "dependabot-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "package", "ecosystem", "manifest",
+                  "severity", "cve", "ghsa",
+                  "vulnerable_range", "patched_version",
+                  "created_at", "fixed_at",
+                  "dismissed_at", "dismissed_reason",
+                  "alert_url"
+              ],
+              dep_rows
+          )
 
-          This is a read-only assessment.
-          Not verified does not mean disabled.
-          Zero alerts does not guarantee secure code.
-          """
+          # Prepare code scanning CSV.
+          code_rows = []
 
-          from textwrap import dedent
+          for alert in code_alerts or [\]:
+              rule = alert.get("rule") or {}
+              tool = alert.get("tool") or {}
+              instance = alert.get("most_recent_instance") or {}
+              location = instance.get("location") or {}
 
+              code_rows.append({
+                  "repository": repo,
+                  "alert_number": alert.get("number"),
+                  "state": alert.get("state"),
+                  "tool": tool.get("name"),
+                  "rule_id": rule.get("id"),
+                  "rule_name": rule.get("name"),
+                  "severity": rule.get("security_severity_level"),
+                  "file": location.get("path"),
+                  "line": location.get("start_line"),
+                  "branch_ref": instance.get("ref"),
+                  "created_at": alert.get("created_at"),
+                  "fixed_at": alert.get("fixed_at"),
+                  "dismissed_at": alert.get("dismissed_at"),
+                  "dismissed_reason": alert.get("dismissed_reason"),
+                  "alert_url": alert.get("html_url")
+              })
+
+          write_csv(
+              "code-scanning-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "tool", "rule_id", "rule_name", "severity",
+                  "file", "line", "branch_ref", "created_at",
+                  "fixed_at", "dismissed_at", "dismissed_reason",
+                  "alert_url"
+              ],
+              code_rows
+          )
+
+          # Prepare secret scanning CSV.
+          # Never export actual detected secret values.
+          secret_rows = []
+
+          for alert in secret_alerts or [\]:
+              secret_rows.append({
+                  "repository": repo,
+                  "alert_number": alert.get("number"),
+                  "state": alert.get("state"),
+                  "secret_type": alert.get("secret_type"),
+                  "resolution": alert.get("resolution"),
+                  "created_at": alert.get("created_at"),
+                  "resolved_at": alert.get("resolved_at")
+              })
+
+          write_csv(
+              "secret-scanning-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "secret_type", "resolution",
+                  "created_at", "resolved_at"
+              ],
+              secret_rows
+          )
+
+          def count_state(records, state, status):
+              if records is None:
+                  return status
+
+              return sum(
+                  1 for alert in records
+                  if alert.get("state") == state
+              )
+
+          def count_closed(records, status, closed_states):
+              if records is None:
+                  return status
+
+              return sum(
+                  1 for alert in records
+                  if alert.get("state") in closed_states
+              )
+
+          summary = {
+              "Repository": repo,
+              "Report date": timestamp,
+              "Visibility": data.get("visibility", "Unknown"),
+              "Dependabot alerts": dependabot_enabled,
+              "Dependabot security updates": security_updates,
+              "Secret scanning": secret_scanning,
+              "Push protection": push_protection,
+              "CodeQL default setup": codeql_setup,
+              "Latest successful CodeQL scan": latest_scan,
+              "Open Dependabot alerts": count_state(
+                  dep_alerts, "open", dep_status
+              ),
+              "Closed Dependabot alerts": count_closed(
+                  dep_alerts, dep_status,
+                  {"fixed", "dismissed", "auto_dismissed"}
+              ),
+              "Open code scanning alerts": count_state(
+                  code_alerts, "open", code_status
+              ),
+              "Closed code scanning alerts": count_closed(
+                  code_alerts, code_status,
+                  {"fixed", "dismissed"}
+              ),
+              "Open secret scanning alerts": count_state(
+                  secret_alerts, "open", secret_status
+              ),
+              "Resolved secret scanning alerts": count_state(
+                  secret_alerts, "resolved", secret_status
+              ),
+              "Dependabot API retrieval": dep_status,
+              "Code scanning API retrieval": code_status,
+              "Secret scanning API retrieval": secret_status,
+              "CodeQL analyses API retrieval": analysis_status
+          }
+
+          # Export the security summary.
+          write_csv(
+              "security-summary.csv",
+              ["security_control", "result"],
+              [
+                  {"security_control": key, "result": value}
+                  for key, value in summary.items()
+              ]
+          )
+
+          # Preserve the GitHub Actions Markdown report.
           with open(
               os.environ["GITHUB_STEP_SUMMARY"],
               "a", encoding="utf-8"
-          ) as summary:
-              summary.write(dedent(report))
+          ) as report:
+              report.write("# GHAS Security Validation Report\n\n")
+              report.write("| Security control | Result |\n")
+              report.write("|---|---|\n")
 
-          print("Security validation report generated.")
+              for key, value in summary.items():
+                  report.write(f"| {key} | {value} |\n")
+
+              report.write("\n## Downloadable reports\n")
+              report.write("- security-summary.csv\n")
+              report.write("- dependabot-alerts.csv\n")
+              report.write("- code-scanning-alerts.csv\n")
+              report.write("- secret-scanning-alerts.csv\n")
+              report.write(
+                  "\nAn empty CSV does not prove zero findings "
+                  "unless the associated API retrieval succeeded.\n"
+              )
+
+          print("Security CSV reports generated.")
+
+          # Fail visibly if report retrieval was incomplete.
+          if any(s != "Success" for s in [
+              dep_status, code_status,
+              secret_status, analysis_status
+          ]):
+              raise SystemExit(
+                  "One or more API exports could not be verified."
+              )
           PY
+
+      - name: Upload GHAS CSV reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghas-security-reports
+          path: reports/*.csv
+          retention-days: 7
+          if-no-files-found: error
