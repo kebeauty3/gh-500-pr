@@ -7,6 +7,6 @@ app = Flask(__name__)
 def get_user():
     username = request.args.get("username")
     connection = sqlite3.connect("users.db")
-    query = "SELECT * FROM users WHERE username = '" + username + "'"
-    result = connection.execute(query).fetchall()
+    query = "SELECT * FROM users WHERE username = ?"
+    result = connection.execute(query, (username,)).fetchall()
     return str(result)
