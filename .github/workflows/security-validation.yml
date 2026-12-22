@@ -197,7 +197,7 @@ jobs:
           # Prepare Dependabot CSV.
           dep_rows = []
 
-          for alert in dep_alerts or [\]:
+          for alert in dep_alerts or []:
               dependency = alert.get("dependency") or {}
               package = dependency.get("package") or {}
               advisory = alert.get("security_advisory") or {}
@@ -246,7 +246,7 @@ jobs:
           # Prepare code scanning CSV.
           code_rows = []
 
-          for alert in code_alerts or [\]:
+          for alert in code_alerts or []:
               rule = alert.get("rule") or {}
               tool = alert.get("tool") or {}
               instance = alert.get("most_recent_instance") or {}
@@ -286,7 +286,7 @@ jobs:
           # Never export actual detected secret values.
           secret_rows = []
 
-          for alert in secret_alerts or [\]:
+          for alert in secret_alerts or []:
               secret_rows.append({
                   "repository": repo,
                   "alert_number": alert.get("number"),
