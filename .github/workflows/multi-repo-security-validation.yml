@@ -1,0 +1,428 @@
+name: GHAS Multi-Repository Security Validation
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  security-assessment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate multiple repositories
+        env:
+          GH_TOKEN: ${{ secrets.GHAS_MULTI_REPO_TOKEN }}
+          GH_OWNER: kebeauty3
+          TARGET_REPOS: gh-500-pr,gh-500-secure,gh-500-gap
+
+        run: |
+          python3 <<'PY'
+          import os
+          import csv
+          import json
+          import urllib.request
+          import urllib.error
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          token = os.environ.get("GH_TOKEN", "")
+          owner = os.environ["GH_OWNER"]
+
+          if not token:
+              raise SystemExit("Missing GHAS_MULTI_REPO_TOKEN")
+
+          targets = [
+              name.strip()
+              for name in os.environ["TARGET_REPOS"].split(",")
+              if name.strip()
+          ]
+
+          api = "https://api.github.com"
+          report_dir = Path("multi-repo-reports")
+          report_dir.mkdir(exist_ok=True)
+          report_date = datetime.now(timezone.utc).isoformat()
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28"
+          }
+
+          def request(path):
+              url = path if path.startswith("https://") else api + path
+
+              if not url.startswith(api + "/"):
+                  return None, "", "Invalid API URL"
+
+              try:
+                  req = urllib.request.Request(
+                      url, headers=headers
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      data = response.read()
+                      return (
+                          json.loads(data) if data else None,
+                          response.headers.get("Link", ""),
+                          "Success"
+                      )
+
+              except urllib.error.HTTPError as exc:
+                  return None, "", f"HTTP {exc.code}"
+
+              except Exception as exc:
+                  return None, "", f"Error: {type(exc).__name__}"
+
+          def get_all(path):
+              results = []
+              url = api + path
+
+              while url:
+                  data, links, status = request(url)
+
+                  if status != "Success":
+                      return None, status
+
+                  if not isinstance(data, list):
+                      return None, "Unexpected response"
+
+                  results.extend(data)
+                  url = None
+
+                  for link in links.split(","):
+                      if 'rel="next"' in link:
+                          url = link.split(";")[0].strip()[1:-1]
+                          break
+
+              return results, "Success"
+
+          def configuration(data, key):
+              settings = data.get("security_and_analysis") or {}
+              return (settings.get(key) or {}).get(
+                  "status", "Unknown"
+              )
+
+          def count_alerts(alerts, states):
+              if alerts is None:
+                  return "Unknown"
+
+              return sum(
+                  alert.get("state") in states
+                  for alert in alerts
+              )
+
+          def csv_safe(value):
+              if isinstance(value, str):
+                  if value.lstrip().startswith(("=", "+", "-", "@")):
+                      return "'" + value
+              return value
+
+          def write_csv(filename, fields, rows):
+              with open(
+                  report_dir / filename,
+                  "w",
+                  newline="",
+                  encoding="utf-8-sig"
+              ) as file:
+                  writer = csv.DictWriter(
+                      file,
+                      fieldnames=fields,
+                      extrasaction="ignore"
+                  )
+                  writer.writeheader()
+
+                  for row in rows:
+                      writer.writerow({
+                          key: csv_safe(value)
+                          for key, value in row.items()
+                      })
+
+          summary = []
+          dependabot_rows = []
+          code_rows = []
+          secret_rows = []
+
+          # Discover repositories accessible to this token.
+          discovered, discovery_status = get_all(
+              "/user/repos?affiliation=owner&per_page=100"
+          )
+
+          discovered_names = {
+              repo["full_name"].lower()
+              for repo in (discovered or [])
+          }
+
+          print("Repository discovery:", discovery_status)
+
+          for name in targets:
+              repository = f"{owner}/{name}"
+              base = f"/repos/{repository}"
+
+              print(f"Assessing {repository}")
+
+              repo, _, repo_status = request(base)
+              repo = repo or {}
+
+              vulnerability_status, _, dep_enabled_status = request(
+                  base + "/vulnerability-alerts"
+              )
+
+              dependabot_enabled = {
+                  "Success": "Enabled",
+                  "HTTP 404": "Unknown or disabled"
+              }.get(dep_enabled_status, "Unknown")
+
+              _, _, updates_status = request(
+                  base + "/automated-security-fixes"
+              )
+
+              updates_enabled = {
+                  "Success": "Enabled",
+                  "HTTP 404": "Unknown or disabled"
+              }.get(updates_status, "Unknown")
+
+              codeql, _, codeql_status = request(
+                  base + "/code-scanning/default-setup"
+              )
+
+              codeql = codeql or {}
+
+              dep, dep_status = get_all(
+                  base + "/dependabot/alerts?per_page=100"
+              )
+
+              code, code_status = get_all(
+                  base + "/code-scanning/alerts?per_page=100"
+              )
+
+              secret, secret_status = get_all(
+                  base + "/secret-scanning/alerts?per_page=100"
+              )
+
+              analyses, analysis_status = get_all(
+                  base + "/code-scanning/analyses?per_page=100"
+              )
+
+              successful_scans = [
+                  item.get("created_at", "")
+                  for item in (analyses or [])
+                  if item.get("tool", {}).get("name", "").lower() == "codeql"
+                  and item.get("ref") == "refs/heads/" + repo.get("default_branch", "")
+                  and not item.get("error")
+              ]
+
+              latest_scan = (
+                  max(successful_scans)
+                  if successful_scans
+                  else (
+                      "No successful scan found"
+                      if analysis_status == "Success"
+                      else "Unknown"
+                  )
+              )
+
+              summary.append({
+                  "repository": repository,
+                  "report_date": report_date,
+                  "visibility": repo.get("visibility", "Unknown"),
+                  "discovered": (
+                      "Yes" if repository.lower() in discovered_names
+                      else "No" if discovery_status == "Success"
+                      else "Unknown"
+                  ),
+                  "dependabot_alerts": dependabot_enabled,
+                  "dependabot_security_updates": updates_enabled,
+                  "secret_scanning": configuration(
+                      repo, "secret_scanning"
+                  ),
+                  "push_protection": configuration(
+                      repo, "secret_scanning_push_protection"
+                  ),
+                  "codeql_default_setup": codeql.get(
+                      "state", "Unknown"
+                  ),
+                  "latest_codeql_scan": latest_scan,
+                  "open_dependabot": count_alerts(dep, {"open"}),
+                  "closed_dependabot": count_alerts(
+                      dep, {"fixed", "dismissed", "auto_dismissed"}
+                  ),
+                  "open_code_scanning": count_alerts(code, {"open"}),
+                  "closed_code_scanning": count_alerts(
+                      code, {"fixed", "dismissed"}
+                  ),
+                  "open_secret_scanning": count_alerts(secret, {"open"}),
+                  "resolved_secret_scanning": count_alerts(
+                      secret, {"resolved"}
+                  ),
+                  "repository_api": repo_status,
+                  "discovery_api": discovery_status,
+                  "dependabot_config_api": dep_enabled_status,
+                  "security_updates_api": updates_status,
+                  "codeql_config_api": codeql_status,
+                  "dependabot_api": dep_status,
+                  "code_scanning_api": code_status,
+                  "secret_scanning_api": secret_status,
+                  "codeql_analyses_api": analysis_status
+              })
+
+              for alert in (dep or []):
+                  advisory = alert.get("security_advisory") or {}
+                  vulnerability = alert.get("security_vulnerability") or {}
+                  package = vulnerability.get("package") or {}
+
+                  dependabot_rows.append({
+                      "repository": repository,
+                      "alert_number": alert.get("number"),
+                      "state": alert.get("state"),
+                      "package": package.get("name"),
+                      "severity": vulnerability.get("severity"),
+                      "cve": advisory.get("cve_id"),
+                      "ghsa": advisory.get("ghsa_id"),
+                      "created_at": alert.get("created_at"),
+                      "fixed_at": alert.get("fixed_at"),
+                      "dismissed_at": alert.get("dismissed_at"),
+                      "dismissed_reason": alert.get("dismissed_reason"),
+                      "alert_url": alert.get("html_url")
+                  })
+
+              for alert in (code or []):
+                  rule = alert.get("rule") or {}
+                  instance = alert.get("most_recent_instance") or {}
+                  location = instance.get("location") or {}
+
+                  code_rows.append({
+                      "repository": repository,
+                      "alert_number": alert.get("number"),
+                      "state": alert.get("state"),
+                      "tool": (alert.get("tool") or {}).get("name"),
+                      "rule_id": rule.get("id"),
+                      "severity": rule.get("security_severity_level") or rule.get("severity"),
+                      "file": location.get("path"),
+                      "line": location.get("start_line"),
+                      "created_at": alert.get("created_at"),
+                      "fixed_at": alert.get("fixed_at"),
+                      "dismissed_at": alert.get("dismissed_at"),
+                      "dismissed_reason": alert.get("dismissed_reason"),
+                      "alert_url": alert.get("html_url")
+                  })
+
+              for alert in (secret or []):
+                  secret_rows.append({
+                      "repository": repository,
+                      "alert_number": alert.get("number"),
+                      "state": alert.get("state"),
+                      "secret_type": alert.get("secret_type"),
+                      "resolution": alert.get("resolution"),
+                      "created_at": alert.get("created_at"),
+                      "resolved_at": alert.get("resolved_at")
+                  })
+
+          write_csv(
+              "multi-repo-security-summary.csv",
+              list(summary[0].keys()),
+              summary
+          )
+
+          write_csv(
+              "multi-repo-dependabot-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "package", "severity", "cve", "ghsa",
+                  "created_at", "fixed_at", "dismissed_at",
+                  "dismissed_reason", "alert_url"
+              ],
+              dependabot_rows
+          )
+
+          write_csv(
+              "multi-repo-code-scanning-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "tool", "rule_id", "severity", "file",
+                  "line", "created_at", "fixed_at",
+                  "dismissed_at", "dismissed_reason", "alert_url"
+              ],
+              code_rows
+          )
+
+          write_csv(
+              "multi-repo-secret-scanning-alerts.csv",
+              [
+                  "repository", "alert_number", "state",
+                  "secret_type", "resolution",
+                  "created_at", "resolved_at"
+              ],
+              secret_rows
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+
+              output.write("# Multi-Repository Security Assessment\n\n")
+              output.write(f"Report date: {report_date}\n\n")
+              output.write(f"Repositories targeted: {len(summary)}\n\n")
+              output.write(f"Discovery API: {discovery_status}\n\n")
+
+              output.write(
+                  "| Repository | CodeQL setup | Dependabot open | "
+                  "Code scanning open | Secret scanning open |\n"
+              )
+
+              output.write("|---|---|---|---|---|\n")
+
+              for row in summary:
+                  output.write(
+                      f"| {row['repository']} | "
+                      f"{row['codeql_default_setup']} | "
+                      f"{row['open_dependabot']} | "
+                      f"{row['open_code_scanning']} | "
+                      f"{row['open_secret_scanning']} |\n"
+                  )
+
+              output.write("\n## API Retrieval Results\n\n")
+
+              for row in summary:
+                  output.write(f"### {row['repository']}\n\n")
+
+                  for key, value in row.items():
+                      if key.endswith("_api"):
+                          output.write(f"- {key}: {value}\n")
+
+                  output.write("\n")
+
+              output.write(
+                  "\nUnknown means unavailable or unverified, "
+                  "not zero vulnerabilities.\n"
+              )
+
+              output.write("\n## CSV Reports\n\n")
+
+              for file in sorted(report_dir.glob("*.csv")):
+                  output.write(f"- {file.name}\n")
+
+          print("Multi-repository reports generated")
+
+          api_issues = [
+              (row["repository"], key, value)
+              for row in summary
+              for key, value in row.items()
+              if key.endswith("_api") and value != "Success"
+          ]
+
+          if api_issues:
+              print("::warning::Some API checks require review. See summary and CSV.")
+
+          PY
+
+      - name: Upload consolidated security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghas-multi-repo-security-reports
+          path: multi-repo-reports/*.csv
+          if-no-files-found: error
+          retention-days: 7
